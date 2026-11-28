@@ -68,6 +68,7 @@ function makeCtx(opts: CtxOptions = {}) {
       config: { providers: async () => ({ data: { providers: [] } }) },
       session: {
         get: async () => ({ data: {} }),
+        status: async () => ({ data: {} }),
         summarize: opts.summarize ?? (async () => true),
       },
     },
@@ -151,7 +152,7 @@ describe("native compaction hooks", () => {
     expect(err).toBeUndefined();
   });
 
-  it("triggers native compaction with auto:true so the session continues", async () => {
+  it("defers native compaction to session idle so it never races the prompt", async () => {
     tmpDir = setupEnv(100, 200, 80);
     let summarizeBody: unknown;
     const hooks = await FourTokenBudgetGuardPlugin(makeCtx({
@@ -173,7 +174,13 @@ describe("native compaction hooks", () => {
       model: { providerID: "p", modelID: "m" },
     });
 
-    // Fire-and-forget summarize: flush the pending async chain.
+    // The request only schedules compaction; summarize must not start from
+    // chat.message while the request is being sent.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(summarizeBody).toBeUndefined();
+
+    // Once the turn is over and the session goes idle, summarize starts.
+    await eventHook({ event: { type: "session.idle", properties: { sessionID } } });
     await new Promise((r) => setTimeout(r, 50));
     expect(summarizeBody).toEqual({ providerID: "p", modelID: "m", auto: true });
   });
