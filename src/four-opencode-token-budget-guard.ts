@@ -85,6 +85,19 @@ const failedCompactionTs = new Map<string, number>();
 
 /** Last model seen for a session, so a later request without `model` can compact. */
 const lastKnownModel = new Map<string, PendingCompaction>();
+/** Bound the model cache like the metrics store so long-lived processes stay flat. */
+const MAX_KNOWN_MODELS = envInt("FOUR_TBG_MAX_SESSIONS", DEFAULT_MAX_SESSIONS);
+
+/** Remember a session's model with insertion-order eviction once the cap is hit. */
+function rememberModel(sessionID: string, model: PendingCompaction): void {
+  lastKnownModel.delete(sessionID);
+  lastKnownModel.set(sessionID, model);
+  while (lastKnownModel.size > MAX_KNOWN_MODELS) {
+    const oldest = lastKnownModel.keys().next().value;
+    if (oldest === undefined) break;
+    lastKnownModel.delete(oldest);
+  }
+}
 
 /** A request that was blocked and should be reposted after compaction. */
 interface BlockedMessage {
@@ -569,24 +582,9 @@ export const FourTokenBudgetGuardPlugin: Plugin = async (ctx) => {
         );
         const basis = budgetBasis(metrics.get(sessionID)) + incoming;
 
-        const modelContext = input.model
-          ? await resolveModelContext(input.model.providerID, input.model.modelID)
-          : null;
-        const limits = effectiveLimits(
-          config.softLimit,
-          config.hardLimit,
-          config.modelMarginPct,
-          modelContext,
-        );
-
-        // Remember which model handles this session: a later request may omit
-        // `model`, but a deferred compaction still needs one.
-        if (input.model?.providerID && input.model?.modelID) {
-          lastKnownModel.set(sessionID, {
-            providerID: input.model.providerID,
-            modelID: input.model.modelID,
-          });
-        }
+        // Resolve the model once and use it for BOTH compaction and model-aware
+        // limits. A request may omit `model`; using the raw input for limits
+        // would then silently bypass the model-aware hard limit.
         const promptModel =
           input.model?.providerID && input.model?.modelID
             ? {
@@ -594,6 +592,23 @@ export const FourTokenBudgetGuardPlugin: Plugin = async (ctx) => {
                 modelID: input.model.modelID,
               }
             : lastKnownModel.get(sessionID);
+        if (input.model?.providerID && input.model?.modelID) {
+          // Remember which model handles this session: a later request may omit
+          // `model`, but a deferred compaction still needs one.
+          rememberModel(sessionID, {
+            providerID: input.model.providerID,
+            modelID: input.model.modelID,
+          });
+        }
+        const modelContext = promptModel
+          ? await resolveModelContext(promptModel.providerID, promptModel.modelID)
+          : null;
+        const limits = effectiveLimits(
+          config.softLimit,
+          config.hardLimit,
+          config.modelMarginPct,
+          modelContext,
+        );
 
         // Native compaction starts at `compactPct` of the effective hard limit,
         // deliberately INCLUDING the over-hard-limit range (#102): once the
@@ -628,21 +643,17 @@ export const FourTokenBudgetGuardPlugin: Plugin = async (ctx) => {
         const child = wantsCompaction ? await isChildSession(sessionID) : false;
 
         // Blocking is only justified when nothing can clear the context soon:
-        // a child session, a summarize already running, or a recent failure
-        // still inside the retry cooldown. Otherwise the request passes and
-        // compaction runs as soon as the session is idle.
+        // a child session, a summarize already running, or an active cooldown
+        // (a failed attempt, or a recent success that still left us above the
+        // hard limit). Otherwise the request passes and compaction runs as soon
+        // as the session is idle.
         const canCompact =
-          !!promptModel && !child && !inFlight && !failedWithinCooldown;
+          !!promptModel && !child && !inFlight && !cooldownActive;
 
-        // A successful summary inside the cooldown must not be repeated (that is
-        // what the cooldown is for), so "scheduled" is stricter than
-        // "canCompact". The toast below distinguishes the two.
-        const scheduled =
-          wantsCompaction &&
-          !!promptModel &&
-          !child &&
-          !inFlight &&
-          !cooldownActive;
+        // "scheduled" is the subset that actually triggers a summarize; a
+        // successful summary inside the cooldown must not be repeated (that is
+        // what the cooldown is for). The toast below distinguishes the two.
+        const scheduled = wantsCompaction && canCompact;
         if (scheduled) {
           scheduleCompaction(sessionID, promptModel!, basis);
         }

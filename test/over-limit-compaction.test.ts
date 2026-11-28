@@ -39,6 +39,9 @@ function setupEnv(soft: number, hard: number, compactPct = 80): string {
   process.env.FOUR_TBG_MAX_START_TOKENS = String(999_999_999);
   process.env.FOUR_TBG_ENABLED = "true";
   process.env.FOUR_TBG_COMPACT_PCT = String(compactPct);
+  // Pin the timing knobs so cooldown assertions do not depend on defaults.
+  process.env.FOUR_TBG_COMPACT_COOLDOWN_MS = "60000";
+  process.env.FOUR_TBG_COMPACT_TIMEOUT_MS = "30000";
   delete process.env.FOUR_TBG_POLICIES;
   const dir = mkdtempSync(join(tmpdir(), "tbg-over-limit-"));
   process.env.XDG_DATA_HOME = dir;
@@ -309,5 +312,41 @@ describe("over-hard-limit compaction (#102)", () => {
     await eventHook(idle(sessionID));
     await tick();
     expect(summarizeCalls).toHaveLength(1);
+  });
+
+  it("blocks on the hard limit when a successful compaction is still cooling down", async () => {
+    tmpDir = setupEnv(100, 200, 80);
+    const { ctx, summarizeCalls } = makeCtx();
+    const hooks = await FourTokenBudgetGuardPlugin(ctx as never);
+    const eventHook = hooks.event as EventHook;
+    const chatMessage = hooks["chat.message"] as ChatHook;
+
+    const sessionID = `over-limit-success-cooldown-${Date.now()}`;
+    await eventHook(stepFinish(sessionID, 250));
+
+    // First request passes and schedules; compaction succeeds on idle, but the
+    // tracked basis stays above the hard limit (no reset event in this unit).
+    const first = await captureError(() =>
+      chatMessage({
+        sessionID,
+        agent: "build",
+        model: { providerID: "p", modelID: "m" },
+      }),
+    );
+    expect(first).toBeUndefined();
+    await eventHook(idle(sessionID));
+    await tick();
+    expect(summarizeCalls).toHaveLength(1);
+
+    // Another request inside the cooldown must be blocked: no compaction will
+    // run now, so the hard limit has to be enforced instead of silently passed.
+    const second = await captureError(() =>
+      chatMessage({
+        sessionID,
+        agent: "build",
+        model: { providerID: "p", modelID: "m" },
+      }),
+    );
+    expect(second).toBeInstanceOf(TokenBudgetExceededError);
   });
 });
