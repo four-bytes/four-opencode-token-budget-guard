@@ -3,10 +3,7 @@ import { envInt, loadConfig } from "./config.js";
 import { effectiveLimits, resolveModelContextLimit } from "./model-context.js";
 import { writeDiaryEntry } from "./diary.js";
 import { estimateTokens } from "./tokens.js";
-import {
-  shouldTriggerCompaction,
-  withTimeout,
-} from "./compaction-trigger.js";
+import { withTimeout } from "./compaction-trigger.js";
 import { TokenBudgetExceededError } from "./errors.js";
 import { logDebugEvent } from "./debug-logger.js";
 import { createThrottle } from "@four-bytes/opencode-plugin-lib";
@@ -57,14 +54,67 @@ let currentSessionID = "";
 // the provider/model is unknown or the lookup failed).
 const modelContextCache = new Map<string, number | null>();
 
-// Last native-compaction trigger per session (epoch ms). Also doubles as the
-// in-flight guard: set synchronously before the summarize call so a
-// re-entrant request cannot start a second summarize.
+// Last native-compaction *attempt* per session (epoch ms). Starts the cooldown
+// so a broken summarize cannot retry-storm. The actual in-flight guard is
+// `compactionInFlight`, kept until the summarize call settles.
 const lastCompactionTs = new Map<string, number>();
 
 // Session → is-child flag. `parentID` never changes for a session, so the
 // lookup is cached per session.
 const childSessionCache = new Map<string, boolean>();
+
+/**
+ * Deferred native compaction (#102).
+ *
+ * `chat.message` runs while opencode is starting the request for the same
+ * session. Calling `session.summarize()` from there races the prompt loop
+ * (`error=Aborted`), so a request only *schedules* compaction here; the
+ * summarize itself starts from a `session.idle` transition instead.
+ */
+interface PendingCompaction {
+  providerID: string;
+  modelID: string;
+}
+const pendingCompaction = new Map<string, PendingCompaction>();
+
+/** Sessions with a `session.summarize()` actually running. */
+const compactionInFlight = new Set<string>();
+
+/** Last *failed* compaction attempt per session (epoch ms). */
+const failedCompactionTs = new Map<string, number>();
+
+/** Last model seen for a session, so a later request without `model` can compact. */
+const lastKnownModel = new Map<string, PendingCompaction>();
+/** Bound the model cache like the metrics store so long-lived processes stay flat. */
+const MAX_KNOWN_MODELS = envInt("FOUR_TBG_MAX_SESSIONS", DEFAULT_MAX_SESSIONS);
+
+/** Remember a session's model with insertion-order eviction once the cap is hit. */
+function rememberModel(sessionID: string, model: PendingCompaction): void {
+  lastKnownModel.delete(sessionID);
+  lastKnownModel.set(sessionID, model);
+  while (lastKnownModel.size > MAX_KNOWN_MODELS) {
+    const oldest = lastKnownModel.keys().next().value;
+    if (oldest === undefined) break;
+    lastKnownModel.delete(oldest);
+  }
+}
+
+/** A request that was blocked and should be reposted after compaction. */
+interface BlockedMessage {
+  texts: string[];
+  agent?: string;
+  model?: { providerID: string; modelID: string };
+}
+const blockedMessages = new Map<string, BlockedMessage>();
+
+/** Sessions where compaction finished and a blocked message must be reposted. */
+const resendOnIdle = new Set<string>();
+
+/** Number of automatic reposts per session (bounded to avoid loops). */
+const resendCounts = new Map<string, number>();
+
+/** Hard cap on automatic reposts of one blocked message path (per session). */
+const MAX_RESENDS = 2;
 
 /** Minimum interval between soft/hard warnings for the same key. */
 const WARN_INTERVAL_MS = 60_000;
@@ -332,48 +382,179 @@ export const FourTokenBudgetGuardPlugin: Plugin = async (ctx) => {
     }
   }
 
-  /**
-   * Trigger opencode's native session compaction (same as the /compact command).
-   * Fire-and-forget from the caller's perspective: it never throws and the
-   * current request continues normally — the compaction acts on later turns.
-   */
-  async function triggerNativeCompaction(
-    sessionID: string,
-    providerID: string,
-    modelID: string,
-  ): Promise<void> {
-    // Set synchronously before any await: the summarizer's own request
-    // re-enters chat.message while this promise is pending. Marking it here
-    // blocks a second summarize (reentrancy) and starts the cooldown, which is
-    // also kept on failure so a broken summarize cannot retry-storm.
-    lastCompactionTs.set(sessionID, Date.now());
-
-    if (await isChildSession(sessionID)) {
-      logDebugEvent("compaction.skipped_child", { sessionID });
-      return;
+  /** True while opencode reports the session as busy or retrying. */
+  async function isSessionBusy(sessionID: string): Promise<boolean> {
+    try {
+      const res = await ctx.client.session.status({
+        query: { directory: process.cwd() },
+      });
+      const status = (res as { data?: Record<string, { type?: string }> }).data?.[
+        sessionID
+      ];
+      return !!status && status.type !== "idle";
+    } catch (err) {
+      // Status is only a safety net; the triggering idle event is the primary
+      // signal, so a failed lookup must not block compaction forever.
+      logDebugEvent("compaction.status_error", {
+        sessionID,
+        error: String(err),
+      });
+      return false;
     }
+  }
+
+  /**
+   * Remember that this session should be compacted once it goes idle (#102).
+   * Deliberately does NOT call summarize: `chat.message` runs while the request
+   * is starting, and summarizing there races the prompt loop.
+   */
+  function scheduleCompaction(
+    sessionID: string,
+    model: { providerID: string; modelID: string },
+    basis: number,
+  ): void {
+    pendingCompaction.set(sessionID, model);
+    logDebugEvent("compaction.deferred", {
+      sessionID,
+      providerID: model.providerID,
+      modelID: model.modelID,
+      budgetBasis: basis,
+    });
+  }
+
+  /**
+   * Run opencode's native session compaction (same as /compact) for a session
+   * whose request previously scheduled it. Only called from an idle transition,
+   * so summarize never runs concurrently with the session's prompt loop.
+   */
+  async function startPendingCompaction(sessionID: string): Promise<void> {
+    const pending = pendingCompaction.get(sessionID);
+    if (!pending) return;
+    if (compactionInFlight.has(sessionID)) return;
+
+    // Claim the session SYNCHRONOUSLY, before any await: two idle events can
+    // interleave while `isChildSession`/`isSessionBusy` are pending, and must
+    // not both start a summarize. `handedOff` marks that the summarize call
+    // itself now owns the flag (it clears it when that call settles).
+    compactionInFlight.add(sessionID);
+    pendingCompaction.delete(sessionID);
+    let handedOff = false;
 
     try {
-      logDebugEvent("compaction.triggered", { sessionID, providerID, modelID });
+      if (await isChildSession(sessionID)) {
+        logDebugEvent("compaction.skipped_child", { sessionID });
+        return;
+      }
+
+      // A queued follow-up prompt may already own the session again. Put the
+      // request back and retry on the next idle transition instead of racing.
+      if (await isSessionBusy(sessionID)) {
+        pendingCompaction.set(sessionID, pending);
+        logDebugEvent("compaction.deferred_busy", { sessionID });
+        return;
+      }
+
+      lastCompactionTs.set(sessionID, Date.now());
+      logDebugEvent("compaction.triggered", {
+        sessionID,
+        providerID: pending.providerID,
+        modelID: pending.modelID,
+      });
       // `auto: true` makes opencode append the synthetic "continue" turn after
       // the summary, so the session resumes the last task instead of stopping.
       // The v1 SDK types omit `auto` (the route accepts it), so it is passed as
       // a plain object rather than an inline literal to avoid excess-property
       // checking.
-      const body = { providerID, modelID, auto: true };
-      await withTimeout(
-        ctx.client.session.summarize({
-          path: { id: sessionID },
-          query: { directory: process.cwd() },
-          body,
-          throwOnError: true,
-        }),
-        config.compactTimeoutMs,
-        "native session.summarize()",
-      );
+      const body = {
+        providerID: pending.providerID,
+        modelID: pending.modelID,
+        auto: true,
+      };
+      const call = ctx.client.session.summarize({
+        path: { id: sessionID },
+        query: { directory: process.cwd() },
+        body,
+        throwOnError: true,
+      });
+      handedOff = true;
+      // Keep the in-flight flag until the underlying call really settles:
+      // `withTimeout` only stops waiting, and a second summarize must never
+      // overlap a still-running one.
+      void Promise.resolve(call)
+        .then(
+          () => {},
+          () => {},
+        )
+        .finally(() => {
+          compactionInFlight.delete(sessionID);
+        });
+      await withTimeout(call, config.compactTimeoutMs, "native session.summarize()");
+      failedCompactionTs.delete(sessionID);
+      logDebugEvent("compaction.succeeded", { sessionID });
     } catch (err) {
+      failedCompactionTs.set(sessionID, Date.now());
       logDebugEvent("compaction.error", { sessionID, error: String(err) });
+    } finally {
+      if (!handedOff) compactionInFlight.delete(sessionID);
     }
+  }
+
+  /**
+   * Repost a request that was blocked while no compaction could run. Called
+   * from an idle transition after compaction has finished, so the user does not
+   * have to retype the message.
+   */
+  async function resendBlockedMessage(sessionID: string): Promise<void> {
+    const msg = blockedMessages.get(sessionID);
+    blockedMessages.delete(sessionID);
+    if (!msg) return;
+    if (msg.texts.length === 0) {
+      // No text part to repost (e.g. an attachment-only prompt).
+      logDebugEvent("compaction.resend_skipped_empty", { sessionID });
+      return;
+    }
+
+    const attempt = (resendCounts.get(sessionID) ?? 0) + 1;
+    resendCounts.set(sessionID, attempt);
+    try {
+      logDebugEvent("compaction.resend", {
+        sessionID,
+        attempt,
+        parts: msg.texts.length,
+      });
+      await ctx.client.session.promptAsync({
+        path: { id: sessionID },
+        query: { directory: process.cwd() },
+        body: {
+          ...(msg.model ? { model: msg.model } : {}),
+          ...(msg.agent ? { agent: msg.agent } : {}),
+          parts: msg.texts.map((text) => ({ type: "text" as const, text })),
+        },
+        throwOnError: true,
+      });
+      safeToast({
+        title: "Token Budget — Message Resent",
+        message:
+          "Compaction finished; the blocked message was resent automatically.",
+        variant: "info",
+      });
+    } catch (err) {
+      logDebugEvent("compaction.resend_error", {
+        sessionID,
+        error: String(err),
+      });
+    }
+  }
+
+  /** Idle transition: repost a blocked message first, otherwise compact. */
+  async function flushIdle(sessionID: string): Promise<void> {
+    if (!sessionID) return;
+    if (resendOnIdle.has(sessionID)) {
+      resendOnIdle.delete(sessionID);
+      await resendBlockedMessage(sessionID);
+      return;
+    }
+    await startPendingCompaction(sessionID);
   }
 
   if (!config.enabled) {
@@ -401,8 +582,26 @@ export const FourTokenBudgetGuardPlugin: Plugin = async (ctx) => {
         );
         const basis = budgetBasis(metrics.get(sessionID)) + incoming;
 
-        const modelContext = input.model
-          ? await resolveModelContext(input.model.providerID, input.model.modelID)
+        // Resolve the model once and use it for BOTH compaction and model-aware
+        // limits. A request may omit `model`; using the raw input for limits
+        // would then silently bypass the model-aware hard limit.
+        const promptModel =
+          input.model?.providerID && input.model?.modelID
+            ? {
+                providerID: input.model.providerID,
+                modelID: input.model.modelID,
+              }
+            : lastKnownModel.get(sessionID);
+        if (input.model?.providerID && input.model?.modelID) {
+          // Remember which model handles this session: a later request may omit
+          // `model`, but a deferred compaction still needs one.
+          rememberModel(sessionID, {
+            providerID: input.model.providerID,
+            modelID: input.model.modelID,
+          });
+        }
+        const modelContext = promptModel
+          ? await resolveModelContext(promptModel.providerID, promptModel.modelID)
           : null;
         const limits = effectiveLimits(
           config.softLimit,
@@ -411,48 +610,82 @@ export const FourTokenBudgetGuardPlugin: Plugin = async (ctx) => {
           modelContext,
         );
 
-        // Native compaction step between soft warning and hard block: once the
-        // basis reaches `compactPct` of the effective hard limit, hand the turn
-        // to opencode's own summarize (fire-and-forget). It acts on FOLLOWING
-        // turns, so the current request proceeds normally.
+        // Native compaction starts at `compactPct` of the effective hard limit,
+        // deliberately INCLUDING the over-hard-limit range (#102): once the
+        // budget is exhausted, compaction is the only way back. It is scheduled
+        // here and started from an idle transition, never from this hook.
         const compactThreshold = Math.floor(
           (limits.hardLimit * config.compactPct) / 100,
         );
-        if (
-          basis >= compactThreshold &&
-          basis < limits.hardLimit &&
-          input.model?.providerID &&
-          input.model?.modelID &&
-          shouldTriggerCompaction(
-            basis,
-            limits.hardLimit,
-            config.compactPct,
-            lastCompactionTs.get(sessionID),
-            config.compactCooldownMs,
-          )
-        ) {
-          void triggerNativeCompaction(
-            sessionID,
-            input.model.providerID,
-            input.model.modelID,
-          );
+        const wantsCompaction = basis >= compactThreshold;
+
+        // Session healthy again: drop stale block/resend bookkeeping.
+        if (!wantsCompaction) {
+          blockedMessages.delete(sessionID);
+          resendOnIdle.delete(sessionID);
+          resendCounts.delete(sessionID);
+        }
+
+        const lastAttemptTs =
+          Math.max(
+            lastCompactionTs.get(sessionID) ?? 0,
+            failedCompactionTs.get(sessionID) ?? 0,
+          ) || undefined;
+        const cooldownActive =
+          lastAttemptTs !== undefined &&
+          Date.now() - lastAttemptTs < config.compactCooldownMs;
+        const failedTs = failedCompactionTs.get(sessionID);
+        const lastTs = lastCompactionTs.get(sessionID);
+        const lastOutcomeFailed =
+          failedTs !== undefined && (lastTs === undefined || failedTs >= lastTs);
+        const failedWithinCooldown = lastOutcomeFailed && cooldownActive;
+        const inFlight = compactionInFlight.has(sessionID);
+        const child = wantsCompaction ? await isChildSession(sessionID) : false;
+
+        // Blocking is only justified when nothing can clear the context soon:
+        // a child session, a summarize already running, or an active cooldown
+        // (a failed attempt, or a recent success that still left us above the
+        // hard limit). Otherwise the request passes and compaction runs as soon
+        // as the session is idle.
+        const canCompact =
+          !!promptModel && !child && !inFlight && !cooldownActive;
+
+        // "scheduled" is the subset that actually triggers a summarize; a
+        // successful summary inside the cooldown must not be repeated (that is
+        // what the cooldown is for). The toast below distinguishes the two.
+        const scheduled = wantsCompaction && canCompact;
+        if (scheduled) {
+          scheduleCompaction(sessionID, promptModel!, basis);
         }
 
         if (basis >= limits.softLimit) {
           const isHard = basis >= limits.hardLimit;
           const level = isHard ? "HARD" : "SOFT";
+          const clampedByModel =
+            modelContext !== null && limits.hardLimit < config.hardLimit;
 
           if (shouldWarn(`${sessionID}:limit:${level}`)) {
             // Toast is scheduled before any await so the hard-limit throw can
             // never skip it. HARD is visually distinct and stays up longer.
-            const clampedByModel =
-              modelContext !== null && limits.hardLimit < config.hardLimit;
+            const blockReason = !promptModel
+              ? "no model available for compaction"
+              : child
+                ? "child sessions cannot be compacted"
+                : inFlight
+                  ? "a compaction is already running"
+                  : failedWithinCooldown
+                    ? "the last compaction failed"
+                    : null;
             safeToast({
-              title: isHard ? "Token Budget — Hard Limit ⛔" : "Token Budget — Soft Limit ⚠️",
+              title: isHard
+                ? "Token Budget — Hard Limit ⛔"
+                : "Token Budget — Soft Limit ⚠️",
               message: isHard
-                ? clampedByModel
-                  ? `Token budget guard blocked the request: ${basis} tokens exceed the model-aware hard limit of ${limits.hardLimit} (model context ${modelContext}). Compact the session or start a new one.`
-                  : `Token budget guard blocked the request: ${basis} tokens exceed the hard limit of ${limits.hardLimit}. Raise FOUR_TBG_HARD_LIMIT or start a new session to continue.`
+                ? blockReason
+                  ? `Token budget guard blocked the request: ${basis} tokens exceed the hard limit of ${limits.hardLimit} (${blockReason}). Run /compact or start a new session to continue.`
+                  : scheduled
+                    ? `Token budget guard: ${basis} tokens exceed the hard limit of ${limits.hardLimit}${clampedByModel ? ` (model-aware, context ${modelContext})` : ""}. Compaction runs automatically when this turn finishes — or run /compact / start a new session now.`
+                    : `Token budget guard: ${basis} tokens exceed the hard limit of ${limits.hardLimit}. A compaction ran recently without getting back under the limit — run /compact or start a new session to continue.`
                 : `Approaching the hard limit: ${basis} tokens (soft=${limits.softLimit}, hard=${limits.hardLimit}).`,
               variant: isHard ? "error" : "warning",
               duration: isHard ? 12000 : undefined,
@@ -465,7 +698,11 @@ export const FourTokenBudgetGuardPlugin: Plugin = async (ctx) => {
             budgetBasis: basis,
             softLimit: limits.softLimit,
             hardLimit: limits.hardLimit,
-            action: isHard ? "throw" : "return",
+            action: isHard
+              ? canCompact
+                ? "defer_compaction"
+                : "throw"
+              : "return",
           });
 
           await maybeWriteDiary(
@@ -476,8 +713,34 @@ export const FourTokenBudgetGuardPlugin: Plugin = async (ctx) => {
             isHard,
           );
 
-          if (isHard) {
-            throw new TokenBudgetExceededError(sessionID, basis, limits.hardLimit);
+          if (isHard && !canCompact) {
+            // Remember the blocked text so it can be reposted after a later
+            // successful compaction — only when compaction is actually possible.
+            if (promptModel && !child) {
+              const texts: string[] = [];
+              for (const part of output?.parts ?? []) {
+                if (part.type === "text") texts.push(part.text);
+              }
+              if (
+                texts.length > 0 &&
+                (resendCounts.get(sessionID) ?? 0) < MAX_RESENDS
+              ) {
+                blockedMessages.set(sessionID, {
+                  texts,
+                  ...(agent ? { agent } : {}),
+                  model: promptModel,
+                });
+                logDebugEvent("compaction.blocked_message_saved", {
+                  sessionID,
+                  parts: texts.length,
+                });
+              }
+            }
+            throw new TokenBudgetExceededError(
+              sessionID,
+              basis,
+              limits.hardLimit,
+            );
           }
         }
 
@@ -577,10 +840,25 @@ export const FourTokenBudgetGuardPlugin: Plugin = async (ctx) => {
     // summarized away. This hook fires after the summary succeeds and before the
     // synthetic "continue" turn, so resetting here clears that stale count; the
     // continue turn then rebuilds a correct post-compaction baseline.
-    "experimental.compaction.autocontinue": async (input) => {
+    //
+    // If a request was blocked while compaction could not run yet (#102), the
+    // generic synthetic "continue" turn is suppressed and the blocked text is
+    // resent on the following idle transition instead.
+    "experimental.compaction.autocontinue": async (input, output) => {
       try {
         resetSessionState(input.sessionID);
-        logDebugEvent("compaction.autocontinue_reset", { sessionID: input.sessionID });
+        logDebugEvent("compaction.autocontinue_reset", {
+          sessionID: input.sessionID,
+        });
+        const blocked = blockedMessages.get(input.sessionID);
+        if (blocked && blocked.texts.length > 0) {
+          if (output) output.enabled = false;
+          resendOnIdle.add(input.sessionID);
+          logDebugEvent("compaction.resend_queued", {
+            sessionID: input.sessionID,
+            parts: blocked.texts.length,
+          });
+        }
       } catch (err) {
         logDebugEvent("hook.error", {
           hook: "experimental.compaction.autocontinue",
@@ -599,6 +877,24 @@ export const FourTokenBudgetGuardPlugin: Plugin = async (ctx) => {
         };
         const type = ev.type;
         const props = ev.properties ?? {};
+
+        // Idle transitions drive deferred compaction and blocked-message reposts
+        // (#102). Summarize is never started from chat.message.
+        if (type === "session.idle") {
+          const idleSession =
+            typeof props.sessionID === "string" ? props.sessionID : "";
+          if (idleSession) void flushIdle(idleSession);
+          return;
+        }
+        if (type === "session.status") {
+          const statusSession =
+            typeof props.sessionID === "string" ? props.sessionID : "";
+          const status = props.status as { type?: string } | undefined;
+          if (statusSession && status?.type === "idle") {
+            void flushIdle(statusSession);
+          }
+          return;
+        }
 
         if (type === "message.part.delta") {
           const sessionID =
